@@ -22,6 +22,9 @@ Useful searches:
 Voice and managers:
 - `AdditiveSynth/VoiceInterceptorAdditiveSynth.h`: generator interceptor that builds/refreshes wavetables, renders samples, handles pitch wheel movement, tracks collectors, and receives modulation target updates.
 - `AdditiveSynth/VoiceInterceptorAdditiveSynthManager.h`: voice interceptor manager that owns collector managers, exposes parameter groups/IDs, applies audio-thread collector snapshots, and wires collectors into active voices.
+- `AdditiveSynth/UnisonStack.h`: unison reader layout, `STACK_VOICES` / `STACK_DETUNE` defaults, and shared-table playback.
+- `AdditiveSynth/TuneOffset.h`: shared octave and fine offset, `TUNE_OCTAVE` / `TUNE_FINE`, and the centre-frequency formula used by the pitch wheel.
+- `AdditiveSynth/NotePlay.h`: per-voice glide and drift, the pitch-wheel range `PLAY_BEND`, and the sample-by-sample centre used in front of the unison readers.
 - `AdditiveSynth/AdditiveSynthHarmonicCollector.h`: base collector interface and shared parameter/modulation handling for level, order, and pan.
 - `AdditiveSynth/AdditiveSynthHarmonicCollectorManager.h`: templated collector manager, parameter group creation, static ID helpers, mod target data, and per-voice collector storage.
 

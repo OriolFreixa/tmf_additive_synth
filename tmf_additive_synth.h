@@ -4,6 +4,9 @@
 #include "FFT.h"
 #include "tmf_intercept_synth/tmf_intercept_synth.h"
 
+#include "AdditiveSynth/NotePlay.h"
+#include "AdditiveSynth/TuneOffset.h"
+#include "AdditiveSynth/UnisonStack.h"
 #include "AdditiveSynth/VoiceInterceptorAdditiveSynth.h"
 #include "AdditiveSynth/VoiceInterceptorAdditiveSynthManager.h"
 #include "AdditiveSynth/AdditiveSynthHarmonicCollector.h"

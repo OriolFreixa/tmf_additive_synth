@@ -26,7 +26,7 @@ namespace
             : collectorOwner (std::make_shared<tmf::HarmonicCollectorManager<StaggeredSpectrumProbe>>()),
               owner ({ collectorOwner })
         {
-            owner.applyParameterSnapshot (std::array<float, 3> { 0.5f, 0.0f, 0.0f });
+            owner.applyParameterSnapshot (std::array<float, 3 + tmf::unisonStack::parameterCount + tmf::tune::parameterCount + tmf::play::parameterCount> { 0.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, static_cast<float> (tmf::play::defaultBendSemitones) });
             for (int index = 0; index < 8; ++index)
             {
                 auto voice = std::dynamic_pointer_cast<tmf::VoiceInterceptorAdditiveSynth> (owner.getOrCreateVoiceInterceptor (index));

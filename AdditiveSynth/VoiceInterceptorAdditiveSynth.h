@@ -12,6 +12,9 @@
 #include "../FFT.h"
 #include "AdditiveSynthHarmonicCollector.h"
 #include "AdditiveWavetableMath.h"
+#include "NotePlay.h"
+#include "TuneOffset.h"
+#include "UnisonStack.h"
 #include "tmf_intercept_synth/tmf_intercept_synth.h"
 #include <algorithm>
 #include <cmath>
@@ -32,11 +35,8 @@ namespace tmf
     public:
         VoiceInterceptorAdditiveSynth()
             : currentNoteNumber (-1),
-              phase (0.0f),
-              phaseIncrement (0.0f),
-              frequency (0.0f),
               sampleRate (0.0f),
-              pitchWheelValue (0.0f),
+              pitchWheelValue (0),
               waveTableBuffer (2, waveTableSize),
               transitionSourceTable (2, waveTableSize),
               generatedWaveTable (2, waveTableSize),
@@ -53,6 +53,7 @@ namespace tmf
         void setTableRefreshVoiceIndex (size_t voiceIndex)
         {
             tableRefreshVoiceIndex = voiceIndex;
+            playing.setVoiceIndex (voiceIndex);
         }
 
         void addHarmonicCollector (shared_ptr<AdditiveSynthHarmonicCollector> collector)
@@ -70,6 +71,7 @@ namespace tmf
             hasPlaybackTable = false;
             tableRefreshCountdown = 0;
             transitionSample = transitionLength;
+            playing.armNote (midiNoteNumber);
 
             pitchWheelMoved (currentPitchWheelPosition);
 
@@ -95,31 +97,66 @@ namespace tmf
 
         void pitchWheelMoved (int newPitchWheelValue) override
         {
-            // Retain immediate pitch refreshes so an upward bend cannot fade out
-            // partials that have already crossed the new Nyquist cutoff.
-            pitchRefreshPending = pitchRefreshPending || pitchWheelValue != newPitchWheelValue;
             pitchWheelValue = newPitchWheelValue;
-            constexpr int numberOfSemitones = 2;
-            const auto baseFrequency = static_cast<float> (juce::MidiMessage::getMidiNoteInHertz (currentNoteNumber));
-            const auto normalizedBend = (static_cast<float> (newPitchWheelValue) - 8192.0f) / 8192.0f;
-            const auto semitones = normalizedBend * static_cast<float> (numberOfSemitones);
-            // Equal temperament: linear Hz steps between adjacent semitones under-stretch
-            // the +2 range (~+194.5¢) and over-stretch the −2 range (~−206.1¢).
-            frequency = baseFrequency * std::pow (2.0f, semitones / 12.0f);
-            phaseIncrement = (juce::MathConstants<float>::twoPi * frequency) / sampleRate;
-
-            // The packed-spectrum cutoff is Nyquist / frequency. Retuning playback
-            // without rebuilding leaves partials that have crossed Nyquist in the
-            // table, and a downward bend keeps the tighter cutoff of the old pitch.
-            markWavetableAsNeedsRefresh();
+            retuneCentre();
         }
 
-        /// Playback frequency after pitch bend. Example: full-up wheel is base * 2^(2/12).
-        float getFrequency() const noexcept { return frequency; }
+        /// Sets the hosted octave and fine offset. Sounding voices retune immediately.
+        /// Example: `voice.setHostedTune (-1, 15.0f)` drops one octave and adds 15 cents.
+        void setHostedTune (int octave, float fineCents)
+        {
+            if (tuning.setHosted (octave, fineCents))
+                retuneCentre();
+        }
+
+        /// Fine tune after modulation, in cents. Example: a full positive offset from zero returns 100.
+        float effectiveTuneFine() const { return tuning.effectiveFine(); }
+
+        /// Stores glide, drift, and bend range. Drift and bend retune sounding voices immediately.
+        /// Example: `voice.setHostedPlay (1.0f, 4.0f, 12)` slides the next note with a ±12 semitone wheel.
+        void setHostedPlay (float glideSeconds, float driftCents, int bendSemitones = play::defaultBendSemitones)
+        {
+            if (playing.setHosted (glideSeconds, driftCents, bendSemitones))
+                retuneCentre();
+        }
+
+        float effectivePlayGlide() const { return playing.effectiveGlide(); }
+
+        float effectivePlayDrift() const { return playing.effectiveDrift(); }
+
+        /// Wheel range in semitones either side of the note. Example: the default is 2.
+        int effectivePlayBend() const { return playing.bendSemitones(); }
+
+        /// 0 at a new slide and 1 when the target note has been reached.
+        float glideFraction() const { return playing.glideFraction(); }
+
+        /// Centre at the playhead, after glide, bend, tune, and drift, before unison detune.
+        float getFrequency() const noexcept { return unison.centreFrequencyHz(); }
+
+        /// Sets the hosted unison count and detune. Readers already sounding keep their phase.
+        /// Example: `voice.setHostedUnison (3, 10.0f)` places readers at -10, 0 and +10 cents.
+        void setHostedUnison (int voices, float detuneCents)
+        {
+            if (unison.setHosted (voices, detuneCents))
+                requestPitchTableRefresh();
+        }
+
+        int unisonReaderCount() const noexcept { return unison.readerCount(); }
+
+        float unisonReaderCents (int index) const noexcept { return unison.readerCents (index); }
+
+        float unisonReaderPhase (int index) const noexcept { return unison.readerPhase (index); }
+
+        /// Detune after modulation, in cents. Example: a full positive offset from zero returns 50.
+        float effectiveUnisonDetune() const { return unison.effectiveDetune(); }
 
         void prepareToPlay (double newSampleRate, int, int numOutputChannels) override
         {
             sampleRate = static_cast<float> (newSampleRate);
+            playing.setSampleRate (sampleRate);
+            if (unison.retune (unison.centreFrequencyHz(), sampleRate))
+                requestPitchTableRefresh();
+            retuneCentre();
             transitionLength = std::max (1, static_cast<int> (std::round (newSampleRate * 0.01)));
             transitionSample = transitionLength;
             hasPlaybackTable = false;
@@ -135,6 +172,7 @@ namespace tmf
         {
             while (numSamples > 0)
             {
+                reserveSliceCutoff (numSamples);
                 if (needToRefreshWaveTable && (tableRefreshCountdown == 0 || pitchRefreshPending || !hasPlaybackTable))
                     refreshWaveTable();
 
@@ -200,6 +238,9 @@ namespace tmf
         /// Binds a collector once before rendering. Example: matrix ticks call the cached harmonic setter directly.
         ModulationTargetBinding bindModulationTarget (const juce::String& id) override
         {
+            if (const auto hostedPitch = bindHostedPitch (id))
+                return *hostedPitch;
+
             for (const auto& collector : harmonicCollectors)
             {
                 // Full collector prefixes avoid scanning unrelated harmonics during graph setup.
@@ -226,6 +267,19 @@ namespace tmf
 
         void updateModTargetValue (juce::String id, float value) override
         {
+            if (id == juce::String (unisonStack::detuneParameterId))
+            {
+                applyDetuneModulation (value);
+                return;
+            }
+            if (id == juce::String (tune::fineParameterId))
+            {
+                applyFineModulation (value);
+                return;
+            }
+            if (updatePlayModulation (id, value))
+                return;
+
             const auto cachedCollector = modParameterToCollector.find (id);
             if (cachedCollector != modParameterToCollector.end())
             {
@@ -245,6 +299,15 @@ namespace tmf
         std::optional<float> getEffectiveModulationTargetPosition (
             const juce::String& id) const noexcept override
         {
+            if (id == juce::String (unisonStack::detuneParameterId))
+                return unisonStack::detuneRange().convertTo0to1 (unison.effectiveDetune());
+            if (id == juce::String (tune::fineParameterId))
+                return tune::fineRange().convertTo0to1 (tuning.effectiveFine());
+            if (id == juce::String (play::glideParameterId))
+                return play::glideRange().convertTo0to1 (playing.effectiveGlide());
+            if (id == juce::String (play::driftParameterId))
+                return play::driftRange().convertTo0to1 (playing.effectiveDrift());
+
             for (const auto& collector : harmonicCollectors)
                 if (const auto position = collector->getEffectiveModulationTargetPosition (id))
                     return position;
@@ -256,30 +319,94 @@ namespace tmf
         void renderTableSpan (juce::AudioBuffer<float>& buffer, int startSample, int numSamples)
         {
             const auto channels = std::min (2, buffer.getNumChannels());
-            float* output[2] { channels > 0 ? buffer.getWritePointer (0, startSample) : nullptr, channels > 1 ? buffer.getWritePointer (1, startSample) : nullptr };
+            float* output[2] { channels > 0 ? buffer.getWritePointer (0, startSample) : nullptr,
+                channels > 1 ? buffer.getWritePointer (1, startSample) : nullptr };
             const float* target[2] { waveTableBuffer.getReadPointer (0), waveTableBuffer.getReadPointer (1) };
             const float* source[2] { transitionSourceTable.getReadPointer (0), transitionSourceTable.getReadPointer (1) };
-            // Share phase, interpolation indices and fade progress across both channels and tables.
-            for (int sample = 0; sample < numSamples; ++sample)
+            play::renderPlayedSpan (unison, playing, pitchWheelValue, tuning.tuneCents(), output, channels, numSamples, target, source, transitionSample, transitionLength);
+        }
+
+        void requestPitchTableRefresh()
+        {
+            pitchRefreshPending = true;
+            markWavetableAsNeedsRefresh();
+        }
+
+        /// The packed cutoff is Nyquist / frequency. Rebuild when that integer changes
+        /// so a sharper reader cannot keep partials that have crossed Nyquist.
+        void retuneCentre()
+        {
+            if (!playing.hasPlayedNote())
+                return;
+
+            const auto playback = playing.centreHz (pitchWheelValue, tuning.tuneCents(), 0);
+            const auto sharpest = playing.sharpestCentreHz (pitchWheelValue, tuning.tuneCents(), 0);
+            if (unison.adoptSharpestCentre (sharpest))
+                requestPitchTableRefresh();
+            unison.setPlaybackCentre (playback);
+        }
+
+        void reserveSliceCutoff (int upcomingSamples)
+        {
+            if (!playing.hasPlayedNote())
+                return;
+
+            const auto sharpest = playing.sharpestCentreHz (pitchWheelValue, tuning.tuneCents(), upcomingSamples);
+            if (unison.adoptSharpestCentre (sharpest))
+                requestPitchTableRefresh();
+        }
+
+        bool updatePlayModulation (const juce::String& id, float value)
+        {
+            if (id == juce::String (play::glideParameterId))
             {
-                const double position = phase / radiantsPerSample;
-                const int first = static_cast<int> (position);
-                const int second = (first + 1) % waveTableSize;
-                const double fraction = position - first;
-                jassert (first >= 0 && first < waveTableSize);
-                const bool fading = transitionSample < transitionLength;
-                const float blend = fading ? static_cast<float> (transitionSample) / static_cast<float> (transitionLength) : 1.0f;
-                for (int channel = 0; channel < channels; ++channel)
-                {
-                    const float next = static_cast<float> (target[channel][first] * (1.0 - fraction) + target[channel][second] * fraction);
-                    const float previous = fading ? static_cast<float> (source[channel][first] * (1.0 - fraction) + source[channel][second] * fraction) : next;
-                    output[channel][sample] += fading ? previous + blend * (next - previous) : next;
-                }
-                transitionSample += fading ? 1 : 0;
-                phase += phaseIncrement;
-                if (phase >= juce::MathConstants<float>::twoPi)
-                    phase -= juce::MathConstants<float>::twoPi;
+                playing.setGlideOffset (value);
+                return true;
             }
+            if (id == juce::String (play::driftParameterId))
+            {
+                if (playing.setDriftOffset (value))
+                    retuneCentre();
+                return true;
+            }
+            return false;
+        }
+
+        void applyDetuneModulation (float normalizedOffset)
+        {
+            if (unison.setDetuneOffset (normalizedOffset))
+                requestPitchTableRefresh();
+        }
+
+        void applyFineModulation (float normalizedOffset)
+        {
+            if (tuning.setFineOffset (normalizedOffset))
+                retuneCentre();
+        }
+
+        std::optional<ModulationTargetBinding> bindHostedPitch (const juce::String& id)
+        {
+            if (id == juce::String (unisonStack::detuneParameterId))
+                return ModulationTargetBinding {
+                    [this] (float value) { applyDetuneModulation (value); },
+                    [this] { return getEffectiveModulationTargetPosition (juce::String (unisonStack::detuneParameterId)); }
+                };
+            if (id == juce::String (tune::fineParameterId))
+                return ModulationTargetBinding {
+                    [this] (float value) { applyFineModulation (value); },
+                    [this] { return getEffectiveModulationTargetPosition (juce::String (tune::fineParameterId)); }
+                };
+            if (id == juce::String (play::glideParameterId))
+                return ModulationTargetBinding {
+                    [this] (float value) { playing.setGlideOffset (value); },
+                    [this] { return getEffectiveModulationTargetPosition (juce::String (play::glideParameterId)); }
+                };
+            if (id == juce::String (play::driftParameterId))
+                return ModulationTargetBinding {
+                    [this] (float value) { updatePlayModulation (juce::String (play::driftParameterId), value); },
+                    [this] { return getEffectiveModulationTargetPosition (juce::String (play::driftParameterId)); }
+                };
+            return std::nullopt;
         }
 
         int initialTableRefreshDelay() const
@@ -311,81 +438,17 @@ namespace tmf
             markWavetableAsNeedsRefresh();
             return true;
         }
-        bool collectHarmonics()
-        {
-            generatedWaveTable.clear();
-            auto keepRefreshing = false;
-
-            auto nyquistFrequency = static_cast<int> (sampleRate / 2.0f);
-            auto nyquistHarmonic = static_cast<int> (static_cast<float> (nyquistFrequency) / frequency);
-            for (auto& collector : harmonicCollectors)
-            {
-                if (collector->getOrder() == -1)
-                    continue;
-
-                // The table has two entries for each harmonic (amplitude and phase)
-                // The first entries is reserved for DC component
-                // The second entry is for the last real nyquistHarmonic, which shouldn't be used
-                auto nyquistTableSize = (nyquistHarmonic * 2) + 2;
-                collector->collectHarmonics (generatedWaveTable, static_cast<size_t> (jmin (waveTableSize, nyquistTableSize)));
-                keepRefreshing = keepRefreshing || collector->waveTableRefreshNeeded();
-            }
-
-            return keepRefreshing;
-        }
-
-        void generateWaveTable()
-        {
-            additiveWavetable::saturateStereoHarmonics (generatedWaveTable);
-            for (int i = 0; i < generatedWaveTable.getNumChannels(); ++i)
-            {
-                auto* channelData = generatedWaveTable.getWritePointer (i);
-                juce::FloatVectorOperations::multiply (channelData, waveTableVolumeMultipliers.data(), waveTableSize);
-
-                fourierTransform.transformRealInverse (channelData);
-            }
-        }
-
-        bool generatedTableMatchesTarget() const
-        {
-            for (int channel = 0; channel < 2; ++channel)
-                if (!std::equal (generatedWaveTable.getReadPointer (channel),
-                        generatedWaveTable.getReadPointer (channel) + waveTableSize,
-                        waveTableBuffer.getReadPointer (channel)))
-                    return false;
-            return true;
-        }
-
-        void installGeneratedWaveTable()
-        {
-            if (hasPlaybackTable && !pitchRefreshPending && generatedTableMatchesTarget())
-                return;
-
-            const auto crossfade = hasPlaybackTable && !pitchRefreshPending;
-            if (crossfade)
-                captureTransitionSource();
-            std::swap (waveTableBuffer, generatedWaveTable);
-            transitionSample = crossfade ? 0 : transitionLength;
-            hasPlaybackTable = true;
-        }
-
-        void captureTransitionSource()
-        {
-            // Retarget from the waveform currently audible, including an unfinished fade.
-            const auto blend = static_cast<float> (transitionSample) / static_cast<float> (transitionLength);
-            for (int channel = 0; channel < 2; ++channel)
-            {
-                auto* source = transitionSourceTable.getWritePointer (channel);
-                const auto* target = waveTableBuffer.getReadPointer (channel);
-                for (int sample = 0; sample < waveTableSize; ++sample)
-                    source[sample] = transitionSample == transitionLength ? target[sample] : source[sample] + blend * (target[sample] - source[sample]);
-            }
-        }
+        bool collectHarmonics();
+        void generateWaveTable();
+        bool generatedTableMatchesTarget() const;
+        void installGeneratedWaveTable();
+        void captureTransitionSource();
 
         int currentNoteNumber;
-        float phase, phaseIncrement;
-        float frequency;
         float sampleRate = 0;
+        unisonStack::UnisonPlayback unison;
+        tune::TuneState tuning;
+        play::PlayState playing;
 
         int pitchWheelValue;
 

@@ -16,11 +16,12 @@ namespace
         explicit HarmonicTransitionFixture (double sampleRate)
             : collector (std::make_shared<tmf::HarmonicCollectorOctaveHarmonicsManager> (1)),
               manager ({ collector }),
-              snapshot (3 + 2 * tmf::maxBoundValue, 0.0f)
+              snapshot (3 + 2 * tmf::maxBoundValue + tmf::unisonStack::parameterCount + tmf::tune::parameterCount + tmf::play::parameterCount, 0.0f)
         {
             snapshot[0] = 1.0f;
             snapshot[1] = 0.0f;
             snapshot[3] = 1.0f;
+            snapshot.back() = static_cast<float> (tmf::play::defaultBendSemitones);
             manager.applyParameterSnapshot (snapshot);
             voice = std::dynamic_pointer_cast<tmf::VoiceInterceptorAdditiveSynth> (manager.getOrCreateVoiceInterceptor (0));
             voice->prepareToPlay (sampleRate, 128, 2);

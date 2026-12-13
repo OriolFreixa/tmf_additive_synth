@@ -270,11 +270,19 @@ TEST_CASE ("InterceptSynth centrally routes additive collector parameter policy"
         std::vector<std::shared_ptr<tmf::HarmonicCollectorManagerInterface>> { collectorManager });
     tmf::InterceptSynth synth ({ additiveManager }, policy, 1);
 
-    CHECK (collectorManager->getParameterDescriptions().size() == 3);
-    CHECK (synth.getHostParameterDescriptions().size() == 2);
-    const auto& targetDescriptions = synth.getModulationTargetDescriptions();
-    REQUIRE (targetDescriptions.size() == 130);
-    CHECK (targetDescriptions[2].id == tmf::VoiceInterceptorModMatrixConstants::amountParameterId + "0");
+    const auto collectorIds = getDescriptionIds (collectorManager->getParameterDescriptions());
+    const auto hostIds = getDescriptionIds (synth.getHostParameterDescriptions());
+    const auto targetIds = getDescriptionIds (synth.getModulationTargetDescriptions());
+    // Stack, tune and play controls also appear here, so check the collector IDs directly.
+    REQUIRE (collectorIds.size() == 3);
+    CHECK (std::ranges::count (collectorIds, orderId) == 1);
+    for (const auto& id : collectorIds)
+    {
+        const auto expectedCount = id == orderId ? 0 : 1;
+        CHECK (std::ranges::count (hostIds, id) == expectedCount);
+        CHECK (std::ranges::count (targetIds, id) == expectedCount);
+    }
+    CHECK (std::ranges::count (targetIds, tmf::VoiceInterceptorModMatrixConstants::amountParameterId + "0") == 1);
 }
 
 TEST_CASE ("Additive synth manager routes parameter changes to collector managers", "[tmf_additive_synth][manager]")
